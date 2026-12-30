@@ -20,6 +20,8 @@ export class AiError extends Error {}
 
 export const NO_AI_CONSENT = 'Paciente sem termo de IA assinado: a IA não lê nem redige nada deste caso. Lance os resultados à mão ou registre o termo assinado na ficha do paciente.';
 
+export const LN_CONSENT_ONLY = 'O termo deste paciente é colhido no prontuário do sistema da clínica e chega pela integração; não se registra aqui.';
+
 export const NO_AI_CONSENT_VERSION = 'Paciente com a versão anterior do termo de IA clínica: a IA não lê nem redige exame de laboratório deste caso. Colha o aceite da v1.1 do termo no prontuário do paciente; até lá, lance os resultados à mão.';
 
 /**
@@ -46,16 +48,32 @@ export function lnVersionCoversLab(version: string | null | undefined): boolean 
 export type AiConsentCheck = 'ok' | 'sem_termo' | 'versao_anterior';
 
 /**
- * Termo do paciente do caso permite IA? Precisa de `assinado`. Manual (ficha do NutroLab, termo
- * local): só isso. Vindo do LN (`consent_method` `ln:ia_clinica …`): também a versão que cobre
- * laboratório — paciente com a v1.0 fica travado até o LN empurrar a v1.1.
+ * Origem do paciente = LN (o app da clínica): existe caso dele criado pela integração
+ * (`cases.origin = 'ln'`, gravado SÓ pelo POST /api/integration/cases). Conta também caso
+ * excluído: a origem não se perde. Não usa `consent_method`, que o formulário local regrava
+ * (revisão c0, 30/12).
+ */
+const FROM_LN_SQL = "EXISTS (SELECT 1 FROM cases lc WHERE lc.patient_id = p.id AND lc.origin = 'ln')";
+
+export async function patientFromLn(patientId: number): Promise<boolean> {
+  const row = (await getAsyncDb().prepare(`SELECT ${FROM_LN_SQL} AS from_ln FROM patients p WHERE p.id = ?`).get(patientId)) as { from_ln?: unknown } | undefined;
+  return Number(row?.from_ln ?? 0) === 1 || row?.from_ln === true;
+}
+
+/**
+ * Termo do paciente do caso permite IA? Precisa de `assinado`. Paciente de ORIGEM LN: também a
+ * versão do termo vinda do LN que cobre laboratório — com a v1.0 fica travado até o LN empurrar a
+ * v1.1 (o formulário local não vale para ele: a rota recusa). Paciente local: termo local, como antes.
  */
 export async function aiConsentCheck(caseId: number): Promise<AiConsentCheck> {
-  const row = (await getAsyncDb().prepare('SELECT p.consent_status, p.consent_method, p.consent_version FROM cases c JOIN patients p ON p.id = c.patient_id WHERE c.id = ?').get(caseId)) as
-    { consent_status?: unknown; consent_method?: unknown; consent_version?: unknown } | undefined;
+  const row = (await getAsyncDb().prepare(`SELECT p.consent_status, p.consent_method, p.consent_version, ${FROM_LN_SQL} AS from_ln FROM cases c JOIN patients p ON p.id = c.patient_id WHERE c.id = ?`).get(caseId)) as
+    { consent_status?: unknown; consent_method?: unknown; consent_version?: unknown; from_ln?: unknown } | undefined;
   if (row?.consent_status !== 'assinado') return 'sem_termo';
-  const fromLn = typeof row.consent_method === 'string' && row.consent_method.startsWith('ln:ia_clinica');
+  const fromLn = Number(row.from_ln ?? 0) === 1 || row.from_ln === true;
   if (!fromLn) return 'ok';
+  // o termo tem de ter vindo do LN (PATCH/POST da integração) E na versão que cobre laboratório
+  const lnTerm = typeof row.consent_method === 'string' && row.consent_method.startsWith('ln:ia_clinica');
+  if (!lnTerm) return 'sem_termo';
   return lnVersionCoversLab(typeof row.consent_version === 'string' ? row.consent_version : null) ? 'ok' : 'versao_anterior';
 }
 

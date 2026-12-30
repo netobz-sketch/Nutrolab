@@ -78,12 +78,20 @@ async function caseWithConsent(status: 'pendente' | 'assinado' | 'recusado' | 'r
   return Number((await adb.prepare('INSERT INTO cases(patient_id, patient_code, birth_date) VALUES (?, ?, ?)').run(pid, code, '1980-06-15')).lastInsertRowid);
 }
 
-async function caseWithLnConsent(version: string, method = `ln:ia_clinica${version ? ` v${version}` : ''}`): Promise<number> {
+/** Paciente com termo assinado; `fromLn` = criado pela integração (caso com origin 'ln', como o POST /api/integration/cases grava). */
+async function caseWithLnConsent(version: string, method = `ln:ia_clinica${version ? ` v${version}` : ''}`, fromLn = true): Promise<{ caseId: number; pid: number }> {
   const adb = getAsyncDb();
   const code = `SEG-LN-${Math.random().toString(36).slice(2, 10)}`;
-  await adb.prepare("INSERT INTO patients(code, name, birth_date, consent_status, consent_method, consent_version) VALUES (?, ?, ?, 'assinado', ?, ?)").run(code, `Paciente ${code}`, '1980-06-15', method, version);
+  await adb.prepare("INSERT INTO patients(code, name, birth_date, consent_status, consent_method, consent_version) VALUES (?, ?, ?, 'assinado', ?, ?)").run(code, code, '1980-06-15', method, version);
   const pid = Number(((await adb.prepare('SELECT id FROM patients WHERE code = ?').get(code)) as { id: number }).id);
-  return Number((await adb.prepare('INSERT INTO cases(patient_id, patient_code, birth_date) VALUES (?, ?, ?)').run(pid, code, '1980-06-15')).lastInsertRowid);
+  const caseId = Number((await adb.prepare('INSERT INTO cases(patient_id, patient_code, birth_date, origin) VALUES (?, ?, ?, ?)').run(pid, code, '1980-06-15', fromLn ? 'ln' : 'manual')).lastInsertRowid);
+  return { caseId, pid };
+}
+
+function consentForm(fields: Record<string, string>): { body: Buffer; type: string } {
+  const boundary = '----segtermo';
+  const parts = Object.entries(fields).map(([k, v]) => `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`);
+  return { body: Buffer.from(parts.join('') + `--${boundary}--\r\n`), type: `multipart/form-data; boundary=${boundary}` };
 }
 
 test('versão do termo do LN: comparação numérica major.minor contra a mínima 1.1', () => {
@@ -97,7 +105,7 @@ test('IA: termo do LN na v1.0 trava as 4 chamadas (laboratório exige a v1.1); t
   try {
     const before = Number(((await getAsyncDb().prepare('SELECT COUNT(*) AS n FROM ai_usage').get()) as { n: number }).n);
     for (const [version, method] of [['1.0', undefined], ['', 'ln:ia_clinica'], ['lixo', undefined]] as const) {
-      const caseId = await caseWithLnConsent(version, method);
+      const { caseId } = await caseWithLnConsent(version, method);
       assert.equal(await ai.aiConsentCheck(caseId), 'versao_anterior', `LN ${version || '(vazia)'}`);
       const calls: Array<[string, () => Promise<unknown>]> = [
         ['extração', () => ai.extractFromFile(Buffer.from('%PDF-1.4'), 'application/pdf', [], caseId)],
@@ -107,14 +115,40 @@ test('IA: termo do LN na v1.0 trava as 4 chamadas (laboratório exige a v1.1); t
       ];
       for (const [label, fn] of calls) await assert.rejects(fn, (e: unknown) => e instanceof ai.AiError && e.message === ai.NO_AI_CONSENT_VERSION, `LN ${version}: ${label}`);
     }
-    assert.equal(await ai.aiConsentCheck(await caseWithLnConsent('1.1')), 'ok');
-    // termo local do NutroLab (assinado na ficha, versão própria): a regra de versão do LN não se aplica
-    assert.equal(await ai.aiConsentCheck(await caseWithLnConsent('2026-11', 'papel assinado')), 'ok');
+    assert.equal(await ai.aiConsentCheck((await caseWithLnConsent('1.1')).caseId), 'ok');
+    // paciente LOCAL do NutroLab (termo da ficha, versão própria): a regra de versão do LN não se aplica
+    assert.equal(await ai.aiConsentCheck((await caseWithLnConsent('2026-11', 'papel assinado', false)).caseId), 'ok');
+    // paciente local cujo método imita o do LN: a origem decide, não o texto do método
+    assert.equal(await ai.aiConsentCheck((await caseWithLnConsent('1.0', 'ln:ia_clinica v1.0', false)).caseId), 'ok');
     const after = Number(((await getAsyncDb().prepare('SELECT COUNT(*) AS n FROM ai_usage').get()) as { n: number }).n);
     assert.equal(after, before, 'nenhuma chamada registrada');
   } finally {
     delete process.env.ANTHROPIC_API_KEY;
   }
+});
+
+test('caminho misto: paciente de origem LN com v1.0 não destrava por termo local (rota recusa, IA segue travada)', async () => {
+  const { caseId, pid } = await caseWithLnConsent('1.0');
+  assert.equal(await ai.patientFromLn(pid), true);
+  assert.equal(await ai.aiConsentCheck(caseId), 'versao_anterior');
+  const f = consentForm({ status: 'assinado', method: 'papel assinado', date: '2026-12-30' });
+  const res = await app.inject({ method: 'POST', url: `/pacientes/${pid}/consentimento`, headers: { ...H, cookie: admin, 'content-type': f.type }, payload: f.body });
+  assert.equal(res.statusCode, 302);
+  const row = (await getAsyncDb().prepare('SELECT consent_status, consent_method, consent_version FROM patients WHERE id = ?').get(pid)) as Record<string, unknown>;
+  assert.deepEqual({ ...row }, { consent_status: 'assinado', consent_method: 'ln:ia_clinica v1.0', consent_version: '1.0' }, 'termo do LN intacto');
+  assert.equal(await ai.aiConsentCheck(caseId), 'versao_anterior', 'IA continua travada');
+  const ficha = await get(admin, `/pacientes/${pid}`);
+  assert.equal(ficha.statusCode, 200);
+  assert.ok(!ficha.body.includes(`action="/pacientes/${pid}/consentimento"`), 'sem formulário local para paciente do LN');
+  assert.ok(ficha.body.includes('colhido no prontuário do sistema da clínica'));
+  // mesmo que o método fosse regravado por fora, paciente do LN sem termo do LN fica travado
+  await getAsyncDb().prepare("UPDATE patients SET consent_method = 'papel assinado', consent_version = '2026-11' WHERE id = ?").run(pid);
+  assert.equal(await ai.aiConsentCheck(caseId), 'sem_termo');
+  // paciente local segue com o formulário
+  const local = await caseWithLnConsent('2026-11', 'papel assinado', false);
+  assert.equal(await ai.patientFromLn(local.pid), false);
+  const localPage = await get(admin, `/pacientes/${local.pid}`);
+  assert.ok(localPage.body.includes(`action="/pacientes/${local.pid}/consentimento"`));
 });
 
 test('IA: sem termo assinado as 4 chamadas com dado do paciente nem começam', async () => {

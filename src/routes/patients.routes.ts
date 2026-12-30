@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { requireAdmin, requireAuth } from '../auth.js';
 import { aiEnabled } from '../ai.js';
 import { audit, CONSENT_DIR, CONSENT_VERSION, DEFAULT_CONSENT_TEXT, getAsyncDb, getSetting, nextPatientCode, num, rowToPatient, str, strOrNull, UPLOAD_DIR, type Patient, type Row } from '../db.js';
+import { LN_CONSENT_ONLY, patientFromLn } from '../ai.js';
 import { evolutionHtml, patientSeries, scoreTimeline } from '../evolution.js';
 import { layout } from '../views/html.js';
 import { consentPrintPage, patientFormPage, patientPage, patientsPage, type PatientCaseRow } from '../views/pages.js';
@@ -85,7 +86,7 @@ export async function patientsRoutes(app: FastifyInstance): Promise<void> {
     if (!p) return reply.code(404).send('Paciente não encontrado');
     const profile = { sex: p.sex, birthDate: p.birth_date, contexts: new Set<string>() };
     const evolution = evolutionHtml(await patientSeries(id, profile), await scoreTimeline(id));
-    return page(request, reply, p.name, patientPage({ p, cases: await patientCases(id), evolution, isAdmin: request.user?.role === 'admin', consentVersion: CONSENT_VERSION }));
+    return page(request, reply, p.name, patientPage({ p, cases: await patientCases(id), evolution, isAdmin: request.user?.role === 'admin', consentVersion: CONSENT_VERSION, fromLn: await patientFromLn(id) }));
   });
   app.get('/pacientes/:id/editar', async (request, reply) => {
     const p = await loadPatient(Number((request.params as { id: string }).id));
@@ -105,6 +106,11 @@ export async function patientsRoutes(app: FastifyInstance): Promise<void> {
     const id = Number((request.params as { id: string }).id);
     const p = await loadPatient(id);
     if (!p) return reply.code(404).send('Paciente não encontrado');
+    // paciente de origem LN: o termo só muda pela integração (revisão c0, 30/12)
+    if (await patientFromLn(id)) {
+      await audit(request.user?.id ?? null, 'consentimento_recusado', 'patient', id, { reason: 'origem_ln' }, request.id);
+      return redirectMsg(reply, `/pacientes/${id}`, LN_CONSENT_ONLY, 'err');
+    }
     let status = '';
     let method = '';
     let date = '';
