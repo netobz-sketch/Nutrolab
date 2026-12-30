@@ -151,6 +151,25 @@ test('caminho misto: paciente de origem LN com v1.0 não destrava por termo loca
   assert.ok(localPage.body.includes(`action="/pacientes/${local.pid}/consentimento"`));
 });
 
+test('paciente de origem LN: código não editável (rota recusa, tela só leitura); paciente local edita', async () => {
+  const { pid } = await caseWithLnConsent('1.1');
+  const before = ((await getAsyncDb().prepare('SELECT code FROM patients WHERE id = ?').get(pid)) as { code: string }).code;
+  const edit = await post(admin, `/pacientes/${pid}/editar`, { code: 'OUTRO-CODIGO', name: 'Paciente LN' });
+  assert.equal(edit.statusCode, 200);
+  assert.ok(edit.body.includes('não pode ser alterado'), 'a tela explica a recusa');
+  const after = ((await getAsyncDb().prepare('SELECT code FROM patients WHERE id = ?').get(pid)) as { code: string }).code;
+  assert.equal(after, before, 'código intacto');
+  // mesmo código (ou vazio) segue editando os outros campos
+  assert.equal((await post(admin, `/pacientes/${pid}/editar`, { code: before, name: 'Paciente LN', goal: 'meta nova' })).statusCode, 302);
+  assert.equal(((await getAsyncDb().prepare('SELECT code, goal FROM patients WHERE id = ?').get(pid)) as { code: string; goal: string }).goal, 'meta nova');
+  const form = await get(admin, `/pacientes/${pid}/editar`);
+  assert.match(form.body, /name="code"[^>]*readonly/);
+  const local = await caseWithLnConsent('2026-11', 'papel assinado', false);
+  const localForm = await get(admin, `/pacientes/${local.pid}/editar`);
+  assert.doesNotMatch(localForm.body, /name="code"[^>]*readonly/);
+  assert.equal((await post(admin, `/pacientes/${local.pid}/editar`, { code: `LOCAL-${local.pid}`, name: 'Paciente local' })).statusCode, 302);
+});
+
 test('IA: sem termo assinado as 4 chamadas com dado do paciente nem começam', async () => {
   process.env.ANTHROPIC_API_KEY = 'sk-ant-teste-sem-rede';
   try {

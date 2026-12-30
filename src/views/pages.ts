@@ -6,7 +6,7 @@ import type { ConductTemplate, Formula, Patient } from '../db.js';
 import type { Evaluation, Guidance, Rule } from '../engine/index.js';
 import { lnPatientUrl, type CentralPasswordLinks } from '../ln-link.js';
 import { attr, brandMark, fmtDate, h, icon, option, statusTag } from './html.js';
-import { LN_CONSENT_ONLY } from '../ai.js';
+import { LN_CODE_LOCKED, LN_CONSENT_ONLY } from '../ai.js';
 
 export interface CaseRow {
   id: number;
@@ -566,14 +566,14 @@ export function patientsPage(patients: Patient[], query: string): string {
 <div class="card flush"><div class="tablewrap"><table><thead><tr><th>Paciente</th><th>Sexo</th><th>Nascimento</th><th>Consentimento</th><th>Contato</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="muted">Nenhum paciente.</td></tr>'}</tbody></table></div></div>`;
 }
 
-export function patientFormPage(p: Patient | null, error: string | null, suggestedCode: string): string {
+export function patientFormPage(p: Patient | null, error: string | null, suggestedCode: string, lockedCode = false): string {
   const v = (k: keyof Patient) => attr(p?.[k] ?? '');
   return `<div class="pagehead"><div><div class="crumbs"><a href="/pacientes">Pacientes</a> / ${p ? h(p.code) : 'novo'}</div><h1>${p ? 'Editar paciente' : 'Novo paciente'}</h1><div class="sub">Dados que se repetem entre os casos. O questionário de cada caso parte daqui.</div></div></div>
 ${error ? `<div class="flash err">${h(error)}</div>` : ''}
 <form method="post" action="${p ? `/pacientes/${p.id}/editar` : '/pacientes'}">
 <div class="card"><h2 style="margin-top:0">Identificação</h2><div class="grid">
 <div style="grid-column:span 2"><label>Nome completo</label><input name="name" required maxlength="120" value="${v('name')}"></div>
-<div><label>Código (nos arquivos e relatórios técnicos)</label><input name="code" maxlength="40" value="${attr(p?.code ?? suggestedCode)}"></div>
+<div><label>Código (nos arquivos e relatórios técnicos)</label><input name="code" maxlength="40" value="${attr(p?.code ?? suggestedCode)}"${lockedCode ? ' readonly aria-readonly="true"' : ''}>${lockedCode ? `<p class="muted small">${h(LN_CODE_LOCKED)}</p>` : ''}</div>
 <div><label>Data de nascimento</label><input name="birth_date" type="date" value="${v('birth_date')}"></div>
 <div><label>Sexo biológico</label><select name="sex">${option('', 'não informado', p?.sex ?? '')}${option('F', 'Feminino', p?.sex ?? '')}${option('M', 'Masculino', p?.sex ?? '')}</select></div>
 <div><label>Telefone / WhatsApp</label><input name="phone" value="${v('phone')}"></div>

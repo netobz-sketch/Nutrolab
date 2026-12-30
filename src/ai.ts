@@ -22,6 +22,8 @@ export const NO_AI_CONSENT = 'Paciente sem termo de IA assinado: a IA não lê n
 
 export const LN_CONSENT_ONLY = 'O termo deste paciente é colhido no prontuário do sistema da clínica e chega pela integração; não se registra aqui.';
 
+export const LN_CODE_LOCKED = 'O código deste paciente liga o cadastro ao sistema da clínica e não pode ser alterado.';
+
 export const NO_AI_CONSENT_VERSION = 'Paciente com a versão anterior do termo de IA clínica: a IA não lê nem redige exame de laboratório deste caso. Colha o aceite da v1.1 do termo no prontuário do paciente; até lá, lance os resultados à mão.';
 
 /**

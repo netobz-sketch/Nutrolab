@@ -489,3 +489,25 @@ test('termo ia_clinica do LN: aceito v1.0 NÃO libera laboratório; v1.1 libera;
   assert.equal(Number(audits.n), 3);
   await own.close();
 });
+
+test('POST /cases: se o caso falha, o paciente pseudônimo criado na mesma chamada é desfeito (sem paciente LN órfão)', async () => {
+  const own = await buildApp();
+  await own.ready();
+  const code = '7b1c2d3e-aaaa-4bbb-8ccc-ddddeeeeffff';
+  const adb = getAsyncDb();
+  // falha forçada só no INSERT do caso deste paciente
+  await adb.exec(`CREATE TRIGGER falha_caso_teste BEFORE INSERT ON cases WHEN NEW.patient_code = '${code}' BEGIN SELECT RAISE(ABORT, 'falha simulada'); END`);
+  try {
+    const r = await own.inject({ method: 'POST', url: '/api/integration/cases', headers: { ...INTERNAL, 'x-integration-token': TOKEN, 'content-type': 'application/json' }, payload: JSON.stringify({ patientCode: code, sex: 'M', consentIaClinica: 'aceito', consentVersion: '1.1' }) });
+    assert.ok(r.statusCode >= 500, `status ${r.statusCode}`);
+    assert.equal(await adb.prepare('SELECT id FROM patients WHERE code = ?').get(code), undefined, 'paciente órfão ficou');
+  } finally {
+    await adb.exec('DROP TRIGGER IF EXISTS falha_caso_teste');
+  }
+  // a nova tentativa cria paciente e caso juntos
+  const ok = await own.inject({ method: 'POST', url: '/api/integration/cases', headers: { ...INTERNAL, 'x-integration-token': TOKEN, 'content-type': 'application/json' }, payload: JSON.stringify({ patientCode: code, sex: 'M' }) });
+  assert.equal(ok.statusCode, 201);
+  const n = (await adb.prepare("SELECT COUNT(*) AS n FROM cases c JOIN patients p ON p.id = c.patient_id WHERE p.code = ? AND c.origin = 'ln'").get(code)) as { n: number };
+  assert.equal(Number(n.n), 1);
+  await own.close();
+});

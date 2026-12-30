@@ -766,13 +766,28 @@ export async function integrationRoutes(app: FastifyInstance, opts: IntegrationO
     // Paciente canônico: o `code` é o uuid do clinica-api; cria o cadastro pseudônimo se ainda não existir.
     const adb = getAsyncDb();
     let patient = (await adb.prepare('SELECT id FROM patients WHERE code = ? AND deleted_at IS NULL').get(d.patientCode)) as Row | undefined;
+    let createdPatientId: number | null = null;
     if (!patient) {
       await adb.prepare('INSERT INTO patients(code, name, birth_date, sex, comorbidities, medications, supplements, goal, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)').run(d.patientCode, d.patientCode, d.birthDate ?? null, d.sex ?? null, d.comorbidities ?? '', d.medications ?? '', d.supplements ?? '', d.goal ?? '');
       patient = (await adb.prepare('SELECT id FROM patients WHERE code = ?').get(d.patientCode)) as Row;
+      createdPatientId = num(patient, 'id');
     }
-    const info = await adb
-      .prepare("INSERT INTO cases(patient_id, patient_code, sex, birth_date, contexts, medications, supplements, comorbidities, goal, notes, status, created_by, origin, ln_patient_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'aberto', NULL, 'ln', ?)")
-      .run(num(patient, 'id'), d.patientCode, d.sex ?? null, d.birthDate ?? null, toContextList(d.contexts).join('|'), d.medications ?? '', d.supplements ?? '', d.comorbidities ?? '', d.goal ?? '', notes, d.lnPatientId ?? null);
+    // Paciente e caso nascem juntos (revisão c0, 30/12): paciente de origem LN sem caso `ln` ficaria
+    // fora da trava de versão. Não dá para usar BEGIN/COMMIT aqui: a conexão é ÚNICA e em fila para
+    // todas as requisições (src/pg/pgdb.ts), e um ROLLBACK levaria junto o que outras requisições
+    // emitiram no meio. Então: se o caso falhar, o paciente criado AGORA (pseudônimo, sem nada
+    // ligado) é desfeito e o erro segue.
+    let info: { lastInsertRowid: number | bigint };
+    try {
+      info = await adb
+        .prepare("INSERT INTO cases(patient_id, patient_code, sex, birth_date, contexts, medications, supplements, comorbidities, goal, notes, status, created_by, origin, ln_patient_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'aberto', NULL, 'ln', ?)")
+        .run(num(patient, 'id'), d.patientCode, d.sex ?? null, d.birthDate ?? null, toContextList(d.contexts).join('|'), d.medications ?? '', d.supplements ?? '', d.comorbidities ?? '', d.goal ?? '', notes, d.lnPatientId ?? null);
+    } catch (err) {
+      if (createdPatientId !== null) {
+        await adb.prepare('DELETE FROM patients WHERE id = ? AND NOT EXISTS (SELECT 1 FROM cases WHERE patient_id = ?)').run(createdPatientId, createdPatientId).catch(() => undefined);
+      }
+      throw err;
+    }
     const id = Number(info.lastInsertRowid);
     await record(request, 'create_case', 'case', id, { patient_code: d.patientCode });
     if (d.consentIaClinica) await applyLnConsent(request, num(patient, 'id'), d.patientCode, d.consentIaClinica, d.consentVersion);

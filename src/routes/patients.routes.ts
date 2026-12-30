@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { requireAdmin, requireAuth } from '../auth.js';
 import { aiEnabled } from '../ai.js';
 import { audit, CONSENT_DIR, CONSENT_VERSION, DEFAULT_CONSENT_TEXT, getAsyncDb, getSetting, nextPatientCode, num, rowToPatient, str, strOrNull, UPLOAD_DIR, type Patient, type Row } from '../db.js';
-import { LN_CONSENT_ONLY, patientFromLn } from '../ai.js';
+import { LN_CODE_LOCKED, LN_CONSENT_ONLY, patientFromLn } from '../ai.js';
 import { evolutionHtml, patientSeries, scoreTimeline } from '../evolution.js';
 import { layout } from '../views/html.js';
 import { consentPrintPage, patientFormPage, patientPage, patientsPage, type PatientCaseRow } from '../views/pages.js';
@@ -64,7 +64,13 @@ export async function patientsRoutes(app: FastifyInstance): Promise<void> {
     if (id && !current) return reply.code(404).send('Paciente não encontrado');
     if (!parsed.success) return page(request, reply, 'Paciente', patientFormPage(current, parsed.error.issues[0]?.message ?? 'Dados inválidos.', (await nextPatientCode())));
     const d = parsed.data;
-    const code = d.code || current?.code || (await nextPatientCode());
+    // paciente de origem LN: o código é o uuid que o liga ao sistema da clínica; não muda (revisão c0)
+    const lockedCode = id !== null && current !== null && (await patientFromLn(id));
+    if (lockedCode && d.code && d.code !== current.code) {
+      await audit(request.user?.id ?? null, 'editar_recusado', 'patient', id, { reason: 'codigo_origem_ln' }, request.id);
+      return page(request, reply, 'Paciente', patientFormPage(current, LN_CODE_LOCKED, (await nextPatientCode()), true));
+    }
+    const code = lockedCode ? current.code : d.code || current?.code || (await nextPatientCode());
     const clash = (await getAsyncDb().prepare('SELECT id FROM patients WHERE code = ? AND id != IFNULL(?, -1)').get(code, id)) as Row | undefined;
     if (clash) return page(request, reply, 'Paciente', patientFormPage(current, `código ${code} já usado por outro paciente`, (await nextPatientCode())));
     let pid = id;
@@ -91,7 +97,7 @@ export async function patientsRoutes(app: FastifyInstance): Promise<void> {
   app.get('/pacientes/:id/editar', async (request, reply) => {
     const p = await loadPatient(Number((request.params as { id: string }).id));
     if (!p) return reply.code(404).send('Paciente não encontrado');
-    return page(request, reply, 'Editar paciente', patientFormPage(p, null, p.code));
+    return page(request, reply, 'Editar paciente', patientFormPage(p, null, p.code, await patientFromLn(p.id)));
   });
 
   /* ------------------------------------------------------- consentimento */
