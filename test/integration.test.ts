@@ -451,6 +451,7 @@ test('utilitários puros: faixas de status, frases curtas e redação do nome', 
 test('termo ia_clinica do LN: aceito v1.0 NÃO libera laboratório; v1.1 libera; PATCH revogado fecha na hora; validação e token', async () => {
   // App próprio: o limite por minuto do app principal já foi gasto pelo teste de rate limit.
   const own = await buildApp();
+  try {
   await own.ready();
   const send = (method: 'POST' | 'PATCH', url: string, body: unknown, headers: Record<string, string> = {}) => own.inject({ method, url, headers: { ...INTERNAL, 'x-integration-token': TOKEN, 'content-type': 'application/json', ...headers }, payload: JSON.stringify(body) });
   const code = '9a8b7c6d-1111-4222-8333-444455556666';
@@ -487,27 +488,54 @@ test('termo ia_clinica do LN: aceito v1.0 NÃO libera laboratório; v1.1 libera;
   assert.equal((await consent()).consent_status, 'revogado');
   const audits = (await getAsyncDb().prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'integ_consent'").get()) as { n: number };
   assert.equal(Number(audits.n), 3);
-  await own.close();
+  } finally {
+    await own.close();
+  }
 });
 
 test('POST /cases: se o caso falha, o paciente pseudônimo criado na mesma chamada é desfeito (sem paciente LN órfão)', async () => {
   const own = await buildApp();
-  await own.ready();
-  const code = '7b1c2d3e-aaaa-4bbb-8ccc-ddddeeeeffff';
   const adb = getAsyncDb();
-  // falha forçada só no INSERT do caso deste paciente
-  await adb.exec(`CREATE TRIGGER falha_caso_teste BEFORE INSERT ON cases WHEN NEW.patient_code = '${code}' BEGIN SELECT RAISE(ABORT, 'falha simulada'); END`);
+  const code = '7b1c2d3e-aaaa-4bbb-8ccc-ddddeeeeffff';
+  const pg = !!process.env.DATABASE_URL?.trim();
+  // falha forçada só no INSERT do caso deste paciente, nos DOIS bancos (produção é Postgres)
+  const armTrap = async () => {
+    if (pg) {
+      await adb.exec(`CREATE OR REPLACE FUNCTION falha_caso_teste() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.patient_code = '${code}' THEN RAISE EXCEPTION 'falha simulada'; END IF; RETURN NEW; END $$`);
+      await adb.exec('CREATE TRIGGER falha_caso_teste BEFORE INSERT ON cases FOR EACH ROW EXECUTE FUNCTION falha_caso_teste()');
+    } else {
+      await adb.exec(`CREATE TRIGGER falha_caso_teste BEFORE INSERT ON cases WHEN NEW.patient_code = '${code}' BEGIN SELECT RAISE(ABORT, 'falha simulada'); END`);
+    }
+  };
+  const disarmTrap = async () => {
+    if (pg) {
+      await adb.exec('DROP TRIGGER IF EXISTS falha_caso_teste ON cases');
+      await adb.exec('DROP FUNCTION IF EXISTS falha_caso_teste()');
+    } else {
+      await adb.exec('DROP TRIGGER IF EXISTS falha_caso_teste');
+    }
+  };
+  const create = (body: unknown) => own.inject({ method: 'POST', url: '/api/integration/cases', headers: { ...INTERNAL, 'x-integration-token': TOKEN, 'content-type': 'application/json' }, payload: JSON.stringify(body) });
   try {
-    const r = await own.inject({ method: 'POST', url: '/api/integration/cases', headers: { ...INTERNAL, 'x-integration-token': TOKEN, 'content-type': 'application/json' }, payload: JSON.stringify({ patientCode: code, sex: 'M', consentIaClinica: 'aceito', consentVersion: '1.1' }) });
-    assert.ok(r.statusCode >= 500, `status ${r.statusCode}`);
-    assert.equal(await adb.prepare('SELECT id FROM patients WHERE code = ?').get(code), undefined, 'paciente órfão ficou');
+    await own.ready();
+    await armTrap();
+    try {
+      const r = await create({ patientCode: code, sex: 'M', consentIaClinica: 'aceito', consentVersion: '1.1' });
+      assert.ok(r.statusCode >= 500, `status ${r.statusCode}`);
+      assert.equal(await adb.prepare('SELECT id FROM patients WHERE code = ?').get(code), undefined, 'paciente órfão ficou');
+    } finally {
+      await disarmTrap();
+    }
+    if (pg) {
+      const left = (await adb.prepare("SELECT COUNT(*) AS n FROM pg_proc WHERE proname = 'falha_caso_teste'").get()) as { n: number };
+      assert.equal(Number(left.n), 0, 'função de teste ficou no banco');
+    }
+    // a nova tentativa cria paciente e caso juntos
+    const ok = await create({ patientCode: code, sex: 'M' });
+    assert.equal(ok.statusCode, 201);
+    const n = (await adb.prepare("SELECT COUNT(*) AS n FROM cases c JOIN patients p ON p.id = c.patient_id WHERE p.code = ? AND c.origin = 'ln'").get(code)) as { n: number };
+    assert.equal(Number(n.n), 1);
   } finally {
-    await adb.exec('DROP TRIGGER IF EXISTS falha_caso_teste');
+    await own.close();
   }
-  // a nova tentativa cria paciente e caso juntos
-  const ok = await own.inject({ method: 'POST', url: '/api/integration/cases', headers: { ...INTERNAL, 'x-integration-token': TOKEN, 'content-type': 'application/json' }, payload: JSON.stringify({ patientCode: code, sex: 'M' }) });
-  assert.equal(ok.statusCode, 201);
-  const n = (await adb.prepare("SELECT COUNT(*) AS n FROM cases c JOIN patients p ON p.id = c.patient_id WHERE p.code = ? AND c.origin = 'ln'").get(code)) as { n: number };
-  assert.equal(Number(n.n), 1);
-  await own.close();
 });
