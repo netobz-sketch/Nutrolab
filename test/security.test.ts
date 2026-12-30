@@ -78,6 +78,45 @@ async function caseWithConsent(status: 'pendente' | 'assinado' | 'recusado' | 'r
   return Number((await adb.prepare('INSERT INTO cases(patient_id, patient_code, birth_date) VALUES (?, ?, ?)').run(pid, code, '1980-06-15')).lastInsertRowid);
 }
 
+async function caseWithLnConsent(version: string, method = `ln:ia_clinica${version ? ` v${version}` : ''}`): Promise<number> {
+  const adb = getAsyncDb();
+  const code = `SEG-LN-${Math.random().toString(36).slice(2, 10)}`;
+  await adb.prepare("INSERT INTO patients(code, name, birth_date, consent_status, consent_method, consent_version) VALUES (?, ?, ?, 'assinado', ?, ?)").run(code, `Paciente ${code}`, '1980-06-15', method, version);
+  const pid = Number(((await adb.prepare('SELECT id FROM patients WHERE code = ?').get(code)) as { id: number }).id);
+  return Number((await adb.prepare('INSERT INTO cases(patient_id, patient_code, birth_date) VALUES (?, ?, ?)').run(pid, code, '1980-06-15')).lastInsertRowid);
+}
+
+test('versão do termo do LN: comparação numérica major.minor contra a mínima 1.1', () => {
+  assert.equal(ai.MIN_LN_LAB_VERSION, '1.1');
+  for (const v of ['1.1', '1.2', '1.10', '2.0', ' 1.1 ']) assert.equal(ai.lnVersionCoversLab(v), true, v);
+  for (const v of ['1.0', '0.9', '', '1', 'abc', '1.1.1', 'v1.1', null, undefined]) assert.equal(ai.lnVersionCoversLab(v), false, String(v));
+});
+
+test('IA: termo do LN na v1.0 trava as 4 chamadas (laboratório exige a v1.1); termo local segue como antes', async () => {
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-teste-sem-rede';
+  try {
+    const before = Number(((await getAsyncDb().prepare('SELECT COUNT(*) AS n FROM ai_usage').get()) as { n: number }).n);
+    for (const [version, method] of [['1.0', undefined], ['', 'ln:ia_clinica'], ['lixo', undefined]] as const) {
+      const caseId = await caseWithLnConsent(version, method);
+      assert.equal(await ai.aiConsentCheck(caseId), 'versao_anterior', `LN ${version || '(vazia)'}`);
+      const calls: Array<[string, () => Promise<unknown>]> = [
+        ['extração', () => ai.extractFromFile(Buffer.from('%PDF-1.4'), 'application/pdf', [], caseId)],
+        ['relatórios', () => ai.writeReports({}, caseId)],
+        ['conduta', () => ai.suggestConduct({}, caseId)],
+        ['fórmulas', () => ai.suggestFormulas({}, caseId)],
+      ];
+      for (const [label, fn] of calls) await assert.rejects(fn, (e: unknown) => e instanceof ai.AiError && e.message === ai.NO_AI_CONSENT_VERSION, `LN ${version}: ${label}`);
+    }
+    assert.equal(await ai.aiConsentCheck(await caseWithLnConsent('1.1')), 'ok');
+    // termo local do NutroLab (assinado na ficha, versão própria): a regra de versão do LN não se aplica
+    assert.equal(await ai.aiConsentCheck(await caseWithLnConsent('2026-11', 'papel assinado')), 'ok');
+    const after = Number(((await getAsyncDb().prepare('SELECT COUNT(*) AS n FROM ai_usage').get()) as { n: number }).n);
+    assert.equal(after, before, 'nenhuma chamada registrada');
+  } finally {
+    delete process.env.ANTHROPIC_API_KEY;
+  }
+});
+
 test('IA: sem termo assinado as 4 chamadas com dado do paciente nem começam', async () => {
   process.env.ANTHROPIC_API_KEY = 'sk-ant-teste-sem-rede';
   try {

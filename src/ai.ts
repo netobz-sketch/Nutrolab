@@ -20,19 +20,63 @@ export class AiError extends Error {}
 
 export const NO_AI_CONSENT = 'Paciente sem termo de IA assinado: a IA não lê nem redige nada deste caso. Lance os resultados à mão ou registre o termo assinado na ficha do paciente.';
 
-/** Termo do paciente do caso permite IA? Só `assinado` (manual: ficha do NutroLab; vindo do LN: termo ia_clinica empurrado pelo LN). */
+export const NO_AI_CONSENT_VERSION = 'Paciente com a versão anterior do termo de IA clínica: a IA não lê nem redige exame de laboratório deste caso. Colha o aceite da v1.1 do termo no prontuário do paciente; até lá, lance os resultados à mão.';
+
+/**
+ * Versão mínima do termo `ia_clinica` do LN que cobre exame de laboratório (decisão do dono,
+ * 2026-12-30): a v1.0 só cobre bioimpedância, relatório e minutas; laudo de laboratório, análise
+ * e conduta exigem a v1.1. Todas as chamadas de IA daqui são de laboratório, então vale para todas.
+ * Contrato com o LN: uma versão futura que TIRE o laboratório precisa subir o major e mudar isto.
+ */
+export const MIN_LN_LAB_VERSION = '1.1';
+
+const parseVersion = (v: string): [number, number] | null => {
+  const m = /^(\d{1,3})\.(\d{1,3})$/.exec(v.trim());
+  return m ? [Number(m[1]), Number(m[2])] : null;
+};
+
+/** A versão do termo do LN cobre laboratório? Comparação numérica major.minor; vazia ou ilegível = não. */
+export function lnVersionCoversLab(version: string | null | undefined): boolean {
+  const v = parseVersion(version ?? '');
+  const min = parseVersion(MIN_LN_LAB_VERSION);
+  if (!v || !min) return false;
+  return v[0] > min[0] || (v[0] === min[0] && v[1] >= min[1]);
+}
+
+export type AiConsentCheck = 'ok' | 'sem_termo' | 'versao_anterior';
+
+/**
+ * Termo do paciente do caso permite IA? Precisa de `assinado`. Manual (ficha do NutroLab, termo
+ * local): só isso. Vindo do LN (`consent_method` `ln:ia_clinica …`): também a versão que cobre
+ * laboratório — paciente com a v1.0 fica travado até o LN empurrar a v1.1.
+ */
+export async function aiConsentCheck(caseId: number): Promise<AiConsentCheck> {
+  const row = (await getAsyncDb().prepare('SELECT p.consent_status, p.consent_method, p.consent_version FROM cases c JOIN patients p ON p.id = c.patient_id WHERE c.id = ?').get(caseId)) as
+    { consent_status?: unknown; consent_method?: unknown; consent_version?: unknown } | undefined;
+  if (row?.consent_status !== 'assinado') return 'sem_termo';
+  const fromLn = typeof row.consent_method === 'string' && row.consent_method.startsWith('ln:ia_clinica');
+  if (!fromLn) return 'ok';
+  return lnVersionCoversLab(typeof row.consent_version === 'string' ? row.consent_version : null) ? 'ok' : 'versao_anterior';
+}
+
 export async function aiConsentGiven(caseId: number): Promise<boolean> {
-  const row = (await getAsyncDb().prepare('SELECT p.consent_status FROM cases c JOIN patients p ON p.id = c.patient_id WHERE c.id = ?').get(caseId)) as { consent_status?: unknown } | undefined;
-  return row?.consent_status === 'assinado';
+  return (await aiConsentCheck(caseId)) === 'ok';
+}
+
+/** Mensagem da trava para a tela do caso; null = liberado. */
+export function aiConsentMessage(check: AiConsentCheck): string | null {
+  return check === 'ok' ? null : check === 'versao_anterior' ? NO_AI_CONSENT_VERSION : NO_AI_CONSENT;
 }
 
 /**
  * Cliente para as chamadas com dado do paciente (extração, relatórios, conduta, fórmulas).
- * Trava dura: sem termo assinado não há chamada, seja qual for a rota que pediu.
+ * Trava dura: sem termo assinado (ou, vindo do LN, sem a versão que cobre laboratório) não há
+ * chamada, seja qual for a rota que pediu.
  */
 async function clinicalClient(caseId: number): Promise<Anthropic> {
   const anthropic = getClient();
-  if (!(await aiConsentGiven(caseId))) throw new AiError(NO_AI_CONSENT);
+  const message = aiConsentMessage(await aiConsentCheck(caseId));
+  if (message) throw new AiError(message);
   return anthropic;
 }
 

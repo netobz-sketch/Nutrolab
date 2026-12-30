@@ -448,7 +448,7 @@ test('utilitários puros: faixas de status, frases curtas e redação do nome', 
   assert.equal(redactPatientName('**Paciente:** Ana Souza · **Coleta:** 2026-10-15\n- Paciente: Ana Souza (código P-1)\nAna Souza voltou.', 'Ana Souza', 'P-1'), '**Coleta:** 2026-10-15\n- Paciente: código P-1\ncódigo P-1 voltou.');
 });
 
-test('termo ia_clinica do LN: criação com aceito libera a IA; PATCH revogado fecha na hora; validação e token', async () => {
+test('termo ia_clinica do LN: aceito v1.0 NÃO libera laboratório; v1.1 libera; PATCH revogado fecha na hora; validação e token', async () => {
   // App próprio: o limite por minuto do app principal já foi gasto pelo teste de rate limit.
   const own = await buildApp();
   await own.ready();
@@ -459,11 +459,18 @@ test('termo ia_clinica do LN: criação com aceito libera a IA; PATCH revogado f
   const newCase = created.json().data.id as number;
   const consent = async () => (await getAsyncDb().prepare('SELECT consent_status, consent_method, consent_version FROM patients WHERE code = ?').get(code)) as { consent_status: string; consent_method: string; consent_version: string };
   assert.deepEqual({ ...(await consent()) }, { consent_status: 'assinado', consent_method: 'ln:ia_clinica v1.0', consent_version: '1.0' });
-  const { aiConsentGiven } = await import('../src/ai.js');
-  assert.equal(await aiConsentGiven(newCase), true);
+  const { aiConsentGiven, aiConsentCheck } = await import('../src/ai.js');
+  // decisão do dono (2026-12-30): a v1.0 não cobre laudo de laboratório
+  assert.equal(await aiConsentCheck(newCase), 'versao_anterior');
+  assert.equal(await aiConsentGiven(newCase), false, 'v1.0 não abre a IA de laboratório');
 
   const patch = (body: unknown, c = code, headers: Record<string, string> = {}) => send('PATCH', `/api/integration/patients/${encodeURIComponent(c)}/consent`, body, headers);
-  const revoked = await patch({ consentIaClinica: 'revogado', consentVersion: '1.0' });
+  const upgraded = await patch({ consentIaClinica: 'aceito', consentVersion: '1.1' });
+  assert.equal(upgraded.statusCode, 200);
+  assert.deepEqual({ ...(await consent()) }, { consent_status: 'assinado', consent_method: 'ln:ia_clinica v1.1', consent_version: '1.1' });
+  assert.equal(await aiConsentGiven(newCase), true, 'aceite da v1.1 empurrado pelo LN abre a trava');
+
+  const revoked = await patch({ consentIaClinica: 'revogado', consentVersion: '1.1' });
   assert.equal(revoked.statusCode, 200);
   assert.deepEqual(revoked.json().data, { patientCode: code, consentStatus: 'revogado' });
   assert.equal((await consent()).consent_status, 'revogado');
@@ -479,6 +486,6 @@ test('termo ia_clinica do LN: criação com aceito libera a IA; PATCH revogado f
   assert.equal((await send('POST', '/api/integration/cases', { patientCode: code })).statusCode, 201);
   assert.equal((await consent()).consent_status, 'revogado');
   const audits = (await getAsyncDb().prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'integ_consent'").get()) as { n: number };
-  assert.equal(Number(audits.n), 2);
+  assert.equal(Number(audits.n), 3);
   await own.close();
 });

@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { requireAuth, requireAdmin } from '../auth.js';
-import { AiError, AI_MODEL, aiConsentGiven, aiEnabled, extractFromFile, NO_AI_CONSENT, suggestConduct, suggestFormulas, writeReports, type Reports } from '../ai.js';
+import { AiError, AI_MODEL, aiConsentCheck, aiConsentMessage, aiEnabled, extractFromFile, suggestConduct, suggestFormulas, writeReports, type Reports } from '../ai.js';
 import { allFormulas, allGuidances, allRules, audit, enabledCalcIds, getAsyncDb, list, num, numOrNull, reportSettings, setSetting, str, strOrNull, tableVersion, UPLOAD_DIR, type Formula, type Row } from '../db.js';
 import { applicableGuidances, COMPLAINTS, computeDerived, computeScore, CONTEXTS, evaluateAll, evaluateResult, gaugeSvg, type Evaluation, type PatientProfile, type ResultInput } from '../engine/index.js';
 import { renderMarkdown } from '../markdown.js';
@@ -372,7 +372,8 @@ export async function casesRoutes(app: FastifyInstance): Promise<void> {
     const results = await loadResults(id);
     const { evals } = (await evaluateCase(c, results));
     const analyses = await loadAnalyses(id);
-    const noConsent = aiEnabled() && !(await aiConsentGiven(id)) ? { kind: 'warn' as const, text: NO_AI_CONSENT } : null;
+    const consentMsg = aiEnabled() ? aiConsentMessage(await aiConsentCheck(id)) : null;
+    const noConsent = consentMsg ? { kind: 'warn' as const, text: consentMsg } : null;
     return page(request, reply, `Caso ${c.patient_code}`, casePage({ c, files: await loadFiles(id), results, evals, analyses, aiOn: aiEnabled(), isAdmin: request.user?.role === 'admin', tableVersion: (await tableVersion()), examOptions: [...new Set((await allRules()).map((r) => r.exam_canonical))].sort() }), (request.query as { msg?: string }).msg ? null : noConsent);
   });
 
